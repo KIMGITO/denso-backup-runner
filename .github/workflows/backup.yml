@@ -74,7 +74,10 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq postgresql-client-17 zstd age jq
           if [ "${{ inputs.job }}" = files ]; then curl -fsSL https://rclone.org/install.sh | sudo bash; fi
-          pg_dump --version; age --version
+          # The runner image ships pg_dump 16 first on PATH; Supabase runs Postgres 17, and an older
+          # pg_dump refuses ("server version mismatch"). Use the 17 tools for every later step.
+          echo /usr/lib/postgresql/17/bin >> "$GITHUB_PATH"
+          /usr/lib/postgresql/17/bin/pg_dump --version; age --version
 
       - name: Check settings
         run: |
