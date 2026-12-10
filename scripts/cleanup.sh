@@ -50,7 +50,7 @@ for tier in hourly daily; do
   list_keys "db/$tier/" | cut -f1 | grep -v '\.json$' | sed "s#^db/$tier/##; s#\.\(tar\.zst\.age\|sha256\)\$##" | sort -u | while read -r n; do
     [ -n "$n" ] || continue
     r2 s3api head-object --bucket "$BUCKET" --key "db/$tier/$n.json" >/dev/null 2>&1 && continue
-    [ $(( NOW - $(epoch_of "$n") )) -gt 86400 ] && ! grep -qx "$n" <<<"$PINS" && delete_backup "$tier" "$n"
+    if [ $(( NOW - $(epoch_of "$n") )) -gt 86400 ] && ! grep -qx "$n" <<<"$PINS"; then delete_backup "$tier" "$n"; fi
   done
 done
 
@@ -61,7 +61,7 @@ r2 s3api list-multipart-uploads --bucket "$BUCKET" --query 'Uploads[].[Key,Uploa
       if [ $(( NOW - $(date -u -d "$started" +%s) )) -gt 86400 ]; then
         r2 s3api abort-multipart-upload --bucket "$BUCKET" --key "$key" --upload-id "$id" || true
       fi
-    done
+    done || true  # grep finds nothing when there are no half uploads: not a failure
 
 # Replaced or deleted uploaded files are kept 30 days in files/archive/YYYY-MM-DD/.
 cutoff="$(date -u -d '-30 days' +%Y-%m-%d)"
