@@ -1,0 +1,97 @@
+name: Backup
+
+# This repository is PUBLIC on purpose (Actions minutes are free). Backups are locked with age
+# public keys, so this runner can make a backup but can never open one. The hourly trigger is the
+# Cloudflare Worker `denso-backup-trigger`, which starts this workflow through the GitHub API
+# (GitHub's own schedule is late or skipped on busy hours). Plan: docs/BACKUP_AND_RESTORE_RUNBOOK.md
+# in the main repo.
+#
+# Two databases: `target` = live or test. Each has a GitHub Environment of the same name holding its
+# own secrets (SUPABASE_DB_URL, SUPABASE_URL, SUPABASE_ANON_KEY, APP_STATUS_KEY, R2 keys, S3 keys) and
+# the variable BACKUP_BUCKET. Secrets both share (Telegram, CLOUDFLARE_ACCOUNT_ID, AGE_RECIPIENTS,
+# DRILL_KEY) can stay repository secrets; an environment secret of the same name wins.
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Which database"
+        type: choice
+        options: [live, test]
+        default: live
+      job:
+        description: "What to run"
+        type: choice
+        options: [backup, files, restore-test, cleanup]
+        default: backup
+      daily:
+        description: "Keep this backup as a daily copy too (before a risky change)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# One run at a time: a backup, cleanup, files copy or restore test never overlaps another.
+# (GitHub keeps one waiting run; the Worker fires every hour, so a skipped one is made up next hour.)
+concurrency:
+  group: backup-lock-${{ inputs.target || 'live' }}
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.target || 'live' }}
+    timeout-minutes: 40
+    env:
+      SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+      APP_STATUS_KEY: ${{ secrets.APP_STATUS_KEY }}
+      AGE_RECIPIENTS: ${{ secrets.AGE_RECIPIENTS }}
+      DRILL_KEY: ${{ secrets.DRILL_KEY }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      SUPABASE_S3_ENDPOINT: ${{ secrets.SUPABASE_S3_ENDPOINT }}
+      SUPABASE_S3_KEY_ID: ${{ secrets.SUPABASE_S3_KEY_ID }}
+      SUPABASE_S3_SECRET: ${{ secrets.SUPABASE_S3_SECRET }}
+      SUPABASE_S3_REGION: ${{ secrets.SUPABASE_S3_REGION }}
+      BACKUP_TARGET: ${{ inputs.target || 'live' }}
+      BACKUP_BUCKET: ${{ vars.BACKUP_BUCKET || (inputs.target == 'test' && 'denso-db-backups-test' || 'denso-db-backups') }}
+      FORCE_DAILY: ${{ inputs.daily }}
+      APP_CODE_COMMIT: ${{ vars.APP_CODE_COMMIT || 'unknown' }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Tools
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo tee /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc >/dev/null
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client-17 zstd age jq
+          if [ "${{ inputs.job }}" = files ]; then curl -fsSL https://rclone.org/install.sh | sudo bash; fi
+          pg_dump --version; age --version
+
+      - name: Check settings
+        run: |
+          missing=""
+          for v in R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY CLOUDFLARE_ACCOUNT_ID; do [ -z "${!v}" ] && missing="$missing $v"; done
+          case "${{ inputs.job }}" in
+            backup) for v in SUPABASE_DB_URL AGE_RECIPIENTS; do [ -z "${!v}" ] && missing="$missing $v"; done ;;
+            files) for v in SUPABASE_S3_ENDPOINT SUPABASE_S3_KEY_ID SUPABASE_S3_SECRET SUPABASE_S3_REGION; do [ -z "${!v}" ] && missing="$missing $v"; done ;;
+            restore-test) [ -z "$DRILL_KEY" ] && missing="$missing DRILL_KEY" ;;
+          esac
+          if [ -n "$missing" ]; then echo "::error::Set these secrets (environment ${BACKUP_TARGET} or repository):$missing"; exit 1; fi
+
+      - name: Run
+        run: |
+          case "${{ inputs.job }}" in
+            backup) scripts/backup.sh ;;
+            files) scripts/files-copy.sh ;;
+            restore-test) scripts/restore-test.sh ;;
+            cleanup) scripts/cleanup.sh ;;
+          esac
