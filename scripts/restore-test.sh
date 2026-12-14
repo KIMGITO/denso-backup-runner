@@ -30,12 +30,18 @@ age -d -i "$WORK/drill.key" "$WORK/b.age" | zstd -d -q | tar -x -C "$WORK/open"
 rm -f "$WORK/drill.key"
 
 step "start database"
-docker run -d --name restore-test -e POSTGRES_PASSWORD=drill "$IMAGE" >/dev/null
-for _ in $(seq 1 60); do docker exec restore-test pg_isready -U postgres -q && break; sleep 2; done
-docker exec restore-test pg_isready -U postgres -q
-PSQL=(docker exec -i -e PGPASSWORD=drill restore-test psql -U postgres -X -q -v ON_ERROR_STOP=0)
+# No network and no scheduler: the copy must never run live's scheduled jobs.
+docker run -d --name restore-test --network none -e POSTGRES_PASSWORD=drill "$IMAGE" \
+  postgres -D /etc/postgresql -c cron.launch_active_jobs=off >/dev/null
+# Ask over TCP: while the image is still setting itself up it answers on the socket only.
+for _ in $(seq 1 90); do docker exec restore-test pg_isready -h 127.0.0.1 -U postgres -q && break; sleep 2; done
+docker exec restore-test pg_isready -h 127.0.0.1 -U postgres -q
+# supabase_admin is the superuser of this image; postgres may not switch triggers off.
+PSQL=(docker exec -i -e PGPASSWORD=drill restore-test psql -h 127.0.0.1 -U supabase_admin -X -q -v ON_ERROR_STOP=0)
 
 step "load"
+# The image brings older, empty auth tables that would block the backup's own.
+"${PSQL[@]}" -d postgres -c 'drop schema if exists auth cascade' -c 'drop schema if exists storage cascade' </dev/null >/dev/null 2>&1
 [ -s "$WORK/open/roles.sql" ] && "${PSQL[@]}" -d postgres < "$WORK/open/roles.sql" >/dev/null 2>&1 || true
 # Triggers must not fire while loading rows.
 { echo "SET session_replication_role = replica;"; cat "$WORK/open/database.sql"; } | "${PSQL[@]}" -d postgres >/dev/null 2>"$WORK/load.err" || true
@@ -46,11 +52,13 @@ BAD=0; N=0
 while IFS=$'\t' read -r tbl want; do
   [ -n "$tbl" ] || continue
   schema="${tbl%%.*}"; table="${tbl#*.}"
-  got="$("${PSQL[@]}" -d postgres -At -c "select count(*) from \"$schema\".\"$table\"" 2>/dev/null || echo missing)"
+  got="$("${PSQL[@]}" -d postgres -At -c "select count(*) from \"$schema\".\"$table\"" </dev/null 2>/dev/null || echo missing)"
   N=$(( N + 1 ))
   if [ "$got" != "$want" ]; then BAD=$(( BAD + 1 )); echo "MISMATCH $tbl: backup $want, restored $got" >&2; fi
 done < "$WORK/open/row-counts.tsv"
+WANT="$(grep -c . "$WORK/open/row-counts.tsv")"
 echo "Load errors: $ERRORS. Tables: $N. Mismatches: $BAD." >&2
+[ "$N" -gt 0 ] && [ "$N" -eq "$WANT" ] || { echo "only $N of $WANT tables were compared" >&2; grep '^ERROR' "$WORK/load.err" | cut -c1-200 | head -20 >&2; exit 1; }
 [ "$BAD" -eq 0 ] || { echo "row counts do not match" >&2; exit 1; }
 
 tell silent "Restore test OK: $N tables, every row count matches ($NAME)."

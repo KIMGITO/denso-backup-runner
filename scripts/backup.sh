@@ -34,7 +34,12 @@ PG_EXCLUDE=(--exclude-schema='pg_*' --exclude-schema=information_schema
 pg_dumpall --dbname="$SUPABASE_DB_URL" --roles-only --no-role-passwords > "$WORK/roles.sql" 2>"$WORK/roles.err" \
   || { cat "$WORK/roles.err" >&2; : > "$WORK/roles.sql"; say "roles dump not allowed for this login; continuing without roles.sql"; }
 # Everything else: schema, data, grants, policies, triggers, in one go. COPY format so rows can be counted.
-pg_dump --dbname="$SUPABASE_DB_URL" --no-owner --quote-all-identifiers "${PG_EXCLUDE[@]}" \
+# Left out to stay inside Supabase Free's 5 GB a month of outbound data (the two were 11 of 15 MB on
+# 2026-12-14): the scheduler's own run log always, and the SQL text of old migrations except in the
+# daily copy. The migration versions and names are always kept (added below); the text is also in git.
+PG_SKIP=(--exclude-table-data=cron.job_run_details)
+[ "$DAILY" = true ] || PG_SKIP+=(--exclude-table-data=supabase_migrations.schema_migrations)
+pg_dump --dbname="$SUPABASE_DB_URL" --no-owner --quote-all-identifiers "${PG_EXCLUDE[@]}" "${PG_SKIP[@]}" \
   --file="$WORK/database.sql"
 # Scheduled jobs live in cron.job (the cron schema is owned by the extension, so dump its rows by hand).
 psql "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -X -q -At -c \
@@ -50,13 +55,19 @@ for t in businesses transactions products customers employees; do
   grep -q "^COPY \"public\".\"$t\" " "$WORK/database.sql" || CHECK_FAIL="${CHECK_FAIL:+$CHECK_FAIL; }table public.$t is missing"
 done
 RAW_SIZE="$(stat -c %s "$WORK/database.sql")"
+# Size without the migration text, so an hourly and a daily copy can be compared with each other.
+DATA_SIZE="$(LC_ALL=C awk '
+  /^COPY "supabase_migrations"\."schema_migrations" / { skip = 1 }
+  !skip { n += length($0) + 1 }
+  skip && /^\\\.$/ { skip = 0 }
+  END { printf "%d", n }' "$WORK/database.sql")"
 LAST_SIZE=0
 LG="$(last_good || true)"
 if [ -n "$LG" ]; then
-  LAST_SIZE="$(r2 s3 cp --only-show-errors "s3://$BUCKET/db/hourly/$(cut -f1 <<<"$LG").json" - | jq -r '.raw_size // 0')"
+  LAST_SIZE="$(r2 s3 cp --only-show-errors "s3://$BUCKET/db/hourly/$(cut -f1 <<<"$LG").json" - | jq -r '.data_size // 0')"
 fi
-if [ "$LAST_SIZE" -gt 100000 ] && [ "$RAW_SIZE" -lt $(( LAST_SIZE / 2 )) ]; then
-  CHECK_FAIL="${CHECK_FAIL:+$CHECK_FAIL; }dump is $RAW_SIZE bytes, under half of the last one ($LAST_SIZE)"
+if [ "$LAST_SIZE" -gt 100000 ] && [ "$DATA_SIZE" -lt $(( LAST_SIZE / 2 )) ]; then
+  CHECK_FAIL="${CHECK_FAIL:+$CHECK_FAIL; }dump is $DATA_SIZE bytes, under half of the last one ($LAST_SIZE)"
 fi
 if [ -n "$CHECK_FAIL" ]; then
   LAST_TEXT="none"
@@ -65,6 +76,15 @@ if [ -n "$CHECK_FAIL" ]; then
   record "$(jq -nc --arg r "$CHECK_FAIL" --arg url "$RUN_URL" '{kind:"backup", status:"check_failed", step:"check", message:$r, run_url:$url}')"
   trap - ERR
   exit 1
+fi
+
+if [ "$DAILY" != true ]; then
+  {
+    echo 'COPY "supabase_migrations"."schema_migrations" ("version", "name") FROM stdin;'
+    psql "$SUPABASE_DB_URL" -v ON_ERROR_STOP=1 -X -q -c \
+      'copy (select version, name from supabase_migrations.schema_migrations order by version) to stdout'
+    echo '\.'
+  } >> "$WORK/database.sql"
 fi
 
 # Row counts per table, read from the COPY blocks.
@@ -82,8 +102,8 @@ step "compress and lock"
 printf '%s\n' "$AGE_RECIPIENTS" | grep -E '^age1' > "$WORK/recipients.txt"
 [ -s "$WORK/recipients.txt" ] || { echo "AGE_RECIPIENTS has no age1... public keys" >&2; exit 1; }
 jq -nc --arg name "$NAME" --arg at "$TAKEN_AT" --arg mig "$LATEST_MIGRATION" --arg commit "${APP_CODE_COMMIT:-unknown}" \
-  --argjson tables "$TABLES" --argjson rows "$ROWS" --argjson raw "$RAW_SIZE" \
-  '{name:$name, taken_at:$at, latest_migration:$mig, code_commit:$commit, tables:$tables, rows:$rows, raw_size:$raw}' > "$WORK/manifest.json"
+  --argjson tables "$TABLES" --argjson rows "$ROWS" --argjson raw "$RAW_SIZE" --argjson data "$DATA_SIZE" \
+  '{name:$name, taken_at:$at, latest_migration:$mig, code_commit:$commit, tables:$tables, rows:$rows, raw_size:$raw, data_size:$data}' > "$WORK/manifest.json"
 mkdir -p "$WORK/out"
 tar -C "$WORK" -cf - roles.sql database.sql cron-jobs.json row-counts.tsv manifest.json \
   | zstd -q -10 -T0 \
